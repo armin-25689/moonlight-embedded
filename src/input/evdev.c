@@ -63,11 +63,10 @@
 #define MT_EVENT_FLAG_MPRESS 0x00001000
 #define MT_EVENT_FLAG_DRAGIN 0x00000020
 #define MT_EVENT_FLAG_DOUBLE 0x00002000
-#define MT_EVENT_FLAG_MOVING 0x00004000
-#define MT_EVENT_FLAG_SCROLL 0x00008000
-#define MT_EVENT_FLAG_SWIPE 0x000F0000
-#define MT_EVENT_FLAG_CORRUPT 0x00100000
-#define MT_EVENT_FLAG_CORRUPT_CANCEL 0x00200000
+#define MT_EVENT_FLAG_MOVING 0x000F0000
+#define MT_EVENT_FLAG_SCROLL 0x00010000
+#define MT_EVENT_FLAG_PINCHS 0x00020000
+#define MT_EVENT_FLAG_CORRUPT 0x01000000
 #define MT_EVENT_FLAG_CLEAN MT_EVENT_FLAG_PRESS
 
 static int keyboardpipefd = -1;
@@ -76,6 +75,7 @@ static const evwcode grabcode = GRABCODE;
 static const evwcode ungrabcode = UNGRABCODE;
 static const evwcode fakegrabcode = FAKEGRABCODE;
 
+static bool li_touch_support = false;
 static bool not_handle_mouse_motion = false;
 static bool not_handle_mouse_motion_var = false;
 static bool waitingToSwitchGrabOnModifierUp = false;
@@ -125,18 +125,17 @@ struct input_device {
   #endif
   struct timeval touchDownTime;
   struct {
+    uint8_t mtChangedSlot[MAX_MT_TOUCH_FINGER + 1];
     int32_t distanceX[MAX_MT_TOUCH_FINGER];
     int32_t distanceY[MAX_MT_TOUCH_FINGER];
     int32_t slotValueX[MAX_MT_TOUCH_FINGER];
     int32_t slotValueY[MAX_MT_TOUCH_FINGER];
-    int32_t lastX[MAX_MT_TOUCH_FINGER];
-    int32_t lastY[MAX_MT_TOUCH_FINGER];
-    uint32_t mtSlot;
-    uint32_t mtChangeSlot;
-    uint32_t fingerMaxNum;
-    uint32_t fingersNum;
-    uint32_t up_finger_num;
-    uint32_t down_finger_num;
+    uint32_t event_times;
+    uint8_t mtSlot;
+    uint8_t fingerMaxNum;
+    uint8_t fingersNum;
+    uint8_t up_finger_num;
+    uint8_t down_finger_num;
   } mt_info; // precision touchpda
   struct {
     bool is_touchpad;
@@ -147,7 +146,10 @@ struct input_device {
     int mtVirtualBoundaryY;
     struct timeval change_time[MAX_MT_TOUCH_FINGER];
     struct timeval last_change_time[MAX_MT_TOUCH_FINGER];
+    int32_t lastX[MAX_MT_TOUCH_FINGER];
+    int32_t lastY[MAX_MT_TOUCH_FINGER];
     uint32_t events;
+    uint32_t last_events;
     uintptr_t event_id;
   };
   struct {
@@ -168,6 +170,7 @@ struct input_device {
   };
 };
 
+#define MT_IN_GAME_MODE(device) (device->mtVirtualBoundaryY > 1)
 #define MT_TEST_INVALID_Y(device, ycor) \
     ((ycor) < (1 + device->mtVirtualBoundaryY))
 #define MT_TEST_IN_VIRTUAL_AREA(device, ycor) \
@@ -594,7 +597,7 @@ static int send_left_click_release (uintptr_t ident, void *data) {
 #define EVDEV_MT_SEND_LPRESS(device, events) \
     device->event_id = 0; \
     LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT); \
-    events |= (((device->mt_info.mtChangeSlot ^ MT_EVENT_FLAG_MASK) << MT_EVENT_BIT_LPRESS) & MT_EVENT_FLAG_LPRESS)
+    events |= (((device->mt_info.mtChangedSlot[0] ^ MT_EVENT_FLAG_MASK) << MT_EVENT_BIT_LPRESS) & MT_EVENT_FLAG_LPRESS)
 
 #define EVDEV_MT_SEND_DRAGIN(device, events) \
     device->event_id = 0; \
@@ -617,7 +620,7 @@ static int send_left_click_release (uintptr_t ident, void *data) {
 #define EVDEV_MT_SEND_RPRESS(device, events) \
     device->event_id = 0; \
     LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT); \
-    events |= (((device->mt_info.mtChangeSlot ^ MT_EVENT_FLAG_MASK) << MT_EVENT_BIT_RPRESS) & MT_EVENT_FLAG_RPRESS)
+    events |= (((device->mt_info.mtChangedSlot[0] ^ MT_EVENT_FLAG_MASK) << MT_EVENT_BIT_RPRESS) & MT_EVENT_FLAG_RPRESS)
 
 #define EVDEV_MT_SEND_RRELEASE(device, events) \
   do { \
@@ -659,6 +662,14 @@ static int send_left_click_release (uintptr_t ident, void *data) {
     device->event_id = 0; \
     events |= (MT_EVENT_FLAG_SCROLL)
 
+#define EVDEV_MT_SEND_PINCHS(device, events) \
+    device->event_id = 0; \
+    for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) { \
+      if ((dev->mt_info.slotValueX[i] & dev->mt_info.slotValueY[i]) != 0) \
+        LiSendTouchEvent(LI_TOUCH_EVENT_DOWN, i, dev->mt_info.slotValueX[i] / ((float)dev->mtXMax), dev->mt_info.slotValueY[i] / ((float)dev->mtYMax), 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN); \
+    }; \
+    events |= (MT_EVENT_FLAG_PINCHS)
+
 static int send_mid_release (uintptr_t fd, void *data) {
   EVDEV_MT_RELEASE(fd, data, EVDEV_MT_SEND_MRELEASE);
 }
@@ -680,14 +691,12 @@ static int send_mid_click (uintptr_t ident, void *data) {
 
 static inline uint32_t mt_release_events (struct input_device *dev, uint32_t worked_events) {
   uint32_t events = 0;
-  if (worked_events & MT_EVENT_FLAG_FINGERS)
-    events |= MT_EVENT_FLAG_FINGERS;
-  if (worked_events & MT_EVENT_FLAG_MOVING)
-    events |= MT_EVENT_FLAG_MOVING;
-  if (worked_events & MT_EVENT_FLAG_DOUBLE)
-    events |= MT_EVENT_FLAG_DOUBLE;
-  if (worked_events & MT_EVENT_FLAG_SCROLL)
-    events |= MT_EVENT_FLAG_SCROLL;
+  events |= (worked_events & MT_EVENT_FLAG_FINGERS);
+  events |= (worked_events & MT_EVENT_FLAG_MOVING);
+  events |= (worked_events & MT_EVENT_FLAG_DOUBLE);
+  events |= (worked_events & MT_EVENT_FLAG_CORRUPT);
+  if (events & MT_EVENT_FLAG_PINCHS)
+     LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
   if (worked_events & MT_EVENT_FLAG_PRESS) {
     if (worked_events & MT_EVENT_FLAG_LPRESS) {
       if ((worked_events & MT_EVENT_FLAG_LPRESS) != (MT_EVENT_FLAG_BUTTON << MT_EVENT_BIT_LPRESS)) {
@@ -709,6 +718,7 @@ static inline uint32_t mt_release_events (struct input_device *dev, uint32_t wor
       EVDEV_MT_SEND_MRELEASE(dev, events);
     }
   }
+  dev->mt_info.event_times++;
   return events;
 }
 
@@ -722,31 +732,19 @@ static int mt_down_event_trigger_handle (uintptr_t ident, void *data) {
   uint32_t released_events = mt_release_events(dev, dev->events);
   dev->events &= ~released_events;
 
-  if (dev->mt_info.down_finger_num == 0)
+  if (dev->mt_info.down_finger_num == 0 || (released_events & MT_EVENT_FLAG_CORRUPT))
     goto reset_down_state;
 
   uint32_t worked_events = dev->events;
-
-  if (worked_events & MT_EVENT_FLAG_CORRUPT) {
-    if (worked_events & MT_EVENT_FLAG_CORRUPT_CANCEL) {
-      dev->events &= ~(MT_EVENT_FLAG_CORRUPT_CANCEL | MT_EVENT_FLAG_CORRUPT);
-    }
-    else {
-      dev->events |= MT_EVENT_FLAG_CORRUPT_CANCEL;
-      goto reset_down_state;
-    }
-  }
-
   uint32_t events = 0;
-
-  uint8_t index = dev->mt_info.mtChangeSlot;
-  uint32_t time_interval = \
-    (dev->change_time[index].tv_sec - dev->last_change_time[index].tv_sec) * 1000000 + \
-    (dev->change_time[index].tv_usec - dev->last_change_time[index].tv_usec);
 
   switch (dev->mt_info.down_finger_num) {
   case MT_EVENT_ONE_FINGER:;
+    uint8_t index = dev->mt_info.mtChangedSlot[0];
     uint8_t p_index = (((worked_events & MT_EVENT_FLAG_LPRESS) >> MT_EVENT_BIT_LPRESS) ^ MT_EVENT_FLAG_MASK);
+    uint32_t time_interval =
+        (dev->change_time[index].tv_sec - dev->last_change_time[index].tv_sec) * 1000000 +
+        (dev->change_time[index].tv_usec - dev->last_change_time[index].tv_usec);
     if (time_interval < (TOUCH_CLICK_DELAY << 1) && index == p_index) {
       events |= MT_EVENT_FLAG_DOUBLE;
     }
@@ -754,12 +752,13 @@ static int mt_down_event_trigger_handle (uintptr_t ident, void *data) {
   dev->events |= events;
 
 reset_down_state:
+
   dev->mt_info.down_finger_num = 0;
 
   return LOOP_OK;
 }
 
-static inline int mt_down_event_moving_handle (uintptr_t ident, void *data, uint32_t advise_fingers) {
+static inline int mt_down_event_moving_handle (uintptr_t ident, void *data, uint32_t advise_fingers, bool pinch_action) {
   struct input_device *dev = (struct input_device *)data;
   uint32_t worked_events = dev->events;
   uint32_t fingersnum = advise_fingers & MT_EVENT_FLAG_FINGERS;
@@ -768,30 +767,40 @@ static inline int mt_down_event_moving_handle (uintptr_t ident, void *data, uint
   // release and handle one finger event
   mt_down_event_trigger_handle(ident, data);
 
-  events |= MT_EVENT_FLAG_MOVING;
-
-  if (worked_events & MT_EVENT_FLAG_CORRUPT)
-    goto moving_exit;
-
   switch (fingersnum) {
   case MT_EVENT_TWO_FINGER:
     if (worked_events & MT_EVENT_FLAG_PRESS)
       break;
-    EVDEV_MT_SEND_SCROLL(dev, events);
+    if (pinch_action) {
+      EVDEV_MT_SEND_PINCHS(dev, events);
+    }
+    else {
+      EVDEV_MT_SEND_SCROLL(dev, events);
+    }
     break;
   case MT_EVENT_THR_FINGER:
     if (worked_events & MT_EVENT_FLAG_LPRESS)
       break;
-    EVDEV_MT_SEND_DRAGIN(dev, events);
+    if (pinch_action) {
+      EVDEV_MT_SEND_PINCHS(dev, events);
+    }
+    else {
+      EVDEV_MT_SEND_DRAGIN(dev, events);
+    }
     break;
   case MT_EVENT_FOU_FINGER:
   case MT_EVENT_FIV_FINGER:
+    if (pinch_action) {
+      EVDEV_MT_SEND_PINCHS(dev, events);
+    }
     break;
   default:
     break;
   }
 
-moving_exit:
+  if ((events & MT_EVENT_FLAG_MOVING) == 0)
+    events |= MT_EVENT_FLAG_MOVING;
+
   events |= fingersnum;
   dev->events |= events;
   return LOOP_OK;
@@ -808,45 +817,33 @@ static int mt_up_event_trigger_handle (uintptr_t ident, void *data) {
 
   events |= mt_release_events(dev, worked_events);
 
-  if (worked_events & MT_EVENT_FLAG_CORRUPT) {
-    events |= (MT_EVENT_FLAG_CORRUPT | MT_EVENT_FLAG_CORRUPT_CANCEL);
+  if (events & (MT_EVENT_FLAG_PRESS | MT_EVENT_FLAG_CORRUPT))
     goto reset_up_state;
-  }
-  if (events & MT_EVENT_FLAG_PRESS)
+  if ((events & MT_EVENT_FLAG_MOVING) == MT_EVENT_FLAG_PINCHS)
     goto reset_up_state;
 
-  uint8_t index = dev->mt_info.mtChangeSlot;
-  uint32_t time_interval = \
-    (dev->change_time[index].tv_sec - dev->last_change_time[index].tv_sec) * 1000000 + \
-    (dev->change_time[index].tv_usec - dev->last_change_time[index].tv_usec);
   int changed_finger_num = dev->mt_info.up_finger_num;
-
-  if (changed_finger_num > 0 &&
-      (time_interval < (TOUCH_CLICK_WAIT)) &&
-       abs(dev->mt_info.distanceX[index]) < (dev->mtPalm << 1) &&
-       abs(dev->mt_info.distanceY[index]) < (dev->mtPalm << 1)) {
-    switch (changed_finger_num) {
-    case MT_EVENT_ONE_FINGER:
-      if (worked_events & MT_EVENT_FLAG_LPRESS)
-        break;
-      send_left_click(dev->event_id, dev);
+  switch (changed_finger_num) {
+  case MT_EVENT_ONE_FINGER:
+    if (worked_events & MT_EVENT_FLAG_LPRESS)
       break;
-    case MT_EVENT_TWO_FINGER:
-      if (worked_events & MT_EVENT_FLAG_RPRESS)
-        break;
-      send_right_click(dev->event_id, dev);
+    send_left_click(dev->event_id, dev);
+    break;
+  case MT_EVENT_TWO_FINGER:
+    if (worked_events & MT_EVENT_FLAG_RPRESS)
       break;
-    case MT_EVENT_THR_FINGER:
-      send_mid_click(dev->event_id, dev);
-      break;
-    }
+    send_right_click(dev->event_id, dev);
+    break;
+  case MT_EVENT_THR_FINGER:
+    send_mid_click(dev->event_id, dev);
+    break;
   }
 
 reset_up_state:
 
   dev->events &= ~events;
+  dev->last_events = events;
   dev->mt_info.up_finger_num = 0;
-  dev->mt_info.down_finger_num = 0;
 
   if (dev->mt_info.fingersNum == 0) {
     memset(&dev->mt_info, 0, sizeof(dev->mt_info));
@@ -856,7 +853,6 @@ reset_up_state:
   return LOOP_OK;
 }
 
-/*
 static inline int get_average_finger_slotvalue(int a, unsigned char count) {
   const uint16_t average_key[2][MAX_MT_TOUCH_FINGER] = { { 1, 1, 11, 1, 13, 21, 9, 1, 7, 13, 23 },
                                                          { 0, 1, 5, 2, 6, 7, 6, 3, 6, 7, 8 } };
@@ -866,7 +862,38 @@ static inline int get_average_finger_slotvalue(int a, unsigned char count) {
   else
     return ((a * average_key[0][index]) >> average_key[1][index]);
 }
-*/
+
+static inline bool test_pinch_palm(int32_t x1a, int32_t y1a, int32_t x2a, int32_t y2a, int32_t x1b, int32_t y1b, int32_t x2b, int32_t y2b) {
+  int32_t d0x = x2a - x1a, d0y = y2a - y1a;
+  int32_t d1x = x2b - x1b, d1y = y2b - y1b;
+
+  int64_t sq0 = d0x * d0x + d0y * d0y;
+  int64_t sq1 = d1x * d1x + d1y * d1y;
+  // use 8%
+  return sq1 > (sq0 * 1.1664f) || sq1 < (sq0 * 0.8464f);
+}
+static inline int test_scroll_or_pinch(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t x3, int32_t y3, int32_t x4, int32_t y4, bool *pinch_var) {
+  int32_t dx1 = x2 - x1, dy1 = y2 - y1;
+  int32_t dx2 = x4 - x3, dy2 = y4 - y3;
+  int64_t dot = dx1 * dx2 + dy1 * dy2;
+  int64_t n1  = dx1 * dx1 + dy1 * dy1;
+  int64_t n2  = dx2 * dx2 + dy2 * dy2;
+
+  int ret = 0;
+  // 30.
+  //(4 * dot * dot) >= (3 * n1 * n2);
+  // lt 45.
+  if ((2 * dot * dot) >= (n1 * n2)) {
+    if (dot < 0) {
+      ret = -1;
+      *pinch_var = true;
+    } else if (dot > 0) {
+      ret = 1;
+      *pinch_var = false;
+    }
+  }
+  return ret;
+}
 
 static int evdev_check_input() {
   int res = 0;
@@ -891,97 +918,278 @@ static bool evdev_handle_event(struct input_event *ev, struct input_device *dev)
   case EV_SYN:
 
     if (dev->mtPalm > 0) {
-      static unsigned char index = 0;
-
-      unsigned char mindex = 0;
-      int corrupt_fingers = 0;
-      int nowDistanceX = 0;
-      int nowDistanceY = 0;
-      int nowDistanceX_abs = 0;
-      int nowDistanceY_abs = 0;
-      int index_x = dev->mt_info.slotValueX[index] - dev->mt_info.lastX[index];
-      int index_y = dev->mt_info.slotValueY[index] - dev->mt_info.lastY[index];
-      for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
-        if (dev->mt_info.slotValueX[i] != 0 && dev->mt_info.slotValueY[i] != 0) {
-          if (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[i])) {
-            if (index == i) {
-              index_x = 0;
-              index_y = 0;
+      static uint8_t index = 0;
+      static int32_t direction = -1;
+      uint8_t mindex = 0;
+      int mov_flag = events & MT_EVENT_FLAG_MOVING;
+      switch (mov_flag) {
+      case MT_EVENT_FLAG_MOVING:
+      case MT_EVENT_FLAG_SCROLL:;
+        int32_t nowDistanceX = 0;
+        int32_t nowDistanceY = 0;
+        int32_t nowDistanceX_abs = 0;
+        int32_t nowDistanceY_abs = 0;
+        int32_t index_x = dev->mt_info.distanceX[index];
+        int32_t index_y = dev->mt_info.distanceY[index];
+        for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
+          int32_t dx = dev->mt_info.distanceX[i];
+          int32_t dy = dev->mt_info.distanceY[i];
+          if (dx != 0 || dy != 0) {
+            if (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[i])) {
+              if (index == i) {
+                index_x = 0;
+                index_y = 0;
+              }
+              continue;
             }
-            dev->mt_info.distanceX[i] = 0;
-            dev->mt_info.distanceY[i] = 0;
-            dev->mt_info.lastX[i] = dev->mt_info.slotValueX[i];
-            dev->mt_info.lastY[i] = dev->mt_info.slotValueY[i];
-            corrupt_fingers++;
-            continue;
-          }
-          int tempX = dev->mt_info.slotValueX[i] - dev->mt_info.lastX[i];
-          int tempY = dev->mt_info.slotValueY[i] - dev->mt_info.lastY[i];
-          int abs_x = abs(tempX);
-          int abs_y = abs(tempY);
-          if ((abs_x + abs_y) > (nowDistanceX_abs + nowDistanceY_abs)) {
-            nowDistanceX = tempX;
-            nowDistanceY = tempY;
-            nowDistanceX_abs = abs_x;
-            nowDistanceY_abs = abs_y;
-            mindex = i;
-          }
-          dev->mt_info.lastX[i] = dev->mt_info.slotValueX[i];
-          dev->mt_info.lastY[i] = dev->mt_info.slotValueY[i];
-          dev->mt_info.distanceX[i] += tempX;
-          dev->mt_info.distanceY[i] += tempY;
-        }
-      }
 
-      if ((dev->mt_info.fingersNum - corrupt_fingers) > 1 && mindex != index) {
-        int palm = dev->mtPalm >> 2;
-        if (nowDistanceX_abs > palm || nowDistanceY_abs > palm) {
-          index = mindex;
+            int abs_x = abs(dx);
+            int abs_y = abs(dy);
+            if ((abs_x + abs_y) > (nowDistanceX_abs + nowDistanceY_abs)) {
+              nowDistanceX = dx;
+              nowDistanceY = dy;
+              nowDistanceX_abs = abs_x;
+              nowDistanceY_abs = abs_y;
+              mindex = i;
+            }
+          }
         }
-        else {
-          nowDistanceX = index_x;
-          nowDistanceY = index_y;
-        }
-      }
 
-      if (events & MT_EVENT_FLAG_MOVING) {
-        if (events & MT_EVENT_FLAG_SCROLL) {
-          int absX = nowDistanceX_abs;
-          int absY = nowDistanceY_abs;
-          bool needX = (absX > absY);
-          int multiZ = needX ? absX : absY;
-          int multi = multiZ > 10 ? (multiZ * 3) : 32;
-          const int divide_bit = 5;
-          int abs_y_sp = absY >> 2;
-          int restrain = 0;
-          if (absX > (absY - abs_y_sp) && absX < (absY + abs_y_sp))
-            restrain = multi;
-          dev->mouseHighResVScroll += (nowDistanceY * (needX ? restrain : multi)) >> divide_bit;
-          // why -nowDistanceX? Because for same scroll direction
-          dev->mouseHighResHScroll += (-nowDistanceX * (needX ? multi : restrain)) >> divide_bit;
+        if (mindex != index) {
+          int palm = dev->mtPalm >> 2;
+          if (nowDistanceX_abs > palm || nowDistanceY_abs > palm) {
+            index = mindex;
+          }
+          else {
+            nowDistanceX = index_x;
+            nowDistanceY = index_y;
+            nowDistanceX_abs = abs(index_x);
+            nowDistanceY_abs = abs(index_y);
+          }
         }
-        else {
+
+        if (mov_flag == MT_EVENT_FLAG_MOVING) {
           dev->mouseDeltaX += nowDistanceX;
           dev->mouseDeltaY += nowDistanceY;
         }
-      }
-      else {
-        bool moving = false;
+        else {
+          int absX = nowDistanceX_abs;
+          int absY = nowDistanceY_abs;
+          bool needX = (absX > absY);
+          int abs_y_sp = absY >> 2;
+          int32_t dx = nowDistanceX;
+          int32_t dy = nowDistanceY;
+          if (absX > (absY + abs_y_sp) || absX < (absY - abs_y_sp)) {
+            if (needX)
+              dy = 0;
+            else
+              dx = 0;
+          }
+          int32_t mdirection = (((dx > 0) - (dx < 0)) << 16) | (((dy > 0) - (dy < 0)) & 0x0000FFFF);
+          if (mdirection != direction) {
+            if (nowDistanceX_abs > dev->mtPalm || nowDistanceY_abs > dev->mtPalm) {
+              dx = dx >> 2;
+              dy = dy >> 2;
+              direction = mdirection;
+            }
+            else
+              goto interrupt_touch_syn;
+          }
+          int multiZ = needX ? absX : absY;
+          int multi = multiZ > 10 ? (multiZ * 3) : 32;
+          const int divide_bit = 5;
+          dev->mouseHighResVScroll += ((dy * multi) >> divide_bit);
+          // why -nowDistanceX? Because for same scroll direction
+          dev->mouseHighResHScroll += (-(dx * multi) >> divide_bit);
+        }
+        break;
+      case MT_EVENT_FLAG_PINCHS:
         for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
-          if (abs(dev->mt_info.distanceX[i]) > dev->mtPalm || abs(dev->mt_info.distanceY[i]) > dev->mtPalm) {
-            moving = true;
-            break;
-          }
+          if ((dev->mt_info.distanceX[i] != 0 || dev->mt_info.distanceY[i] != 0) &&
+              (dev->mt_info.slotValueX[i] & dev->mt_info.slotValueY[i]) != 0)
+            LiSendTouchEvent(LI_TOUCH_EVENT_MOVE, i, dev->mt_info.slotValueX[i] / ((float)dev->mtXMax), dev->mt_info.slotValueY[i] / ((float)dev->mtYMax), 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
         }
-        if (moving) {
+        break;
+      case 0:;
+        int corrupt_fingers = 0;
+        bool pinch_action = false;
+        bool swipe_action = false;
+        int32_t absX[MAX_MT_TOUCH_FINGER] = {0};
+        int32_t absY[MAX_MT_TOUCH_FINGER] = {0};
+        int32_t totalX = 0, totalY = 0;
+        uint8_t slots[MAX_MT_TOUCH_FINGER] = {0};
+        uint8_t slots_count = 0;
+        int max_x_abs = 0, max_y_abs = 0;
+        for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
+          if ((dev->mt_info.slotValueX[i] & dev->mt_info.slotValueY[i]) == 0)
+            continue;
+          if (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[i])) {
+            corrupt_fingers++;
+            continue;
+          }
+          totalX += dev->mt_info.distanceX[i];
+          totalY += dev->mt_info.distanceY[i];
+          absX[i] = abs(dev->mt_info.distanceX[i]);
+          absY[i] = abs(dev->mt_info.distanceY[i]);
+          slots[slots_count] = i;
+          if ((absX[i] + absY[i]) > (max_x_abs + max_y_abs)) {
+            max_x_abs = absX[i];
+            max_y_abs = absY[i];
+            slots[slots_count] = slots[0];
+            slots[0] = i;
+          }
+          slots_count++;
+        }
+
+#define TEST_DISTANCES_FOR_PINCH(N, pinch_var, dislist) \
+  do { \
+            int32_t max_n = dev->mt_info.distance##N[dislist[0]]; \
+            int max_n_symbol = max_n >> 31; \
+            int max_dim = pinch_palm; \
+            for (int j = 1, i = dislist[1]; j < dislist##_count; j++, i = dislist[j]) { \
+              int32_t now_n = dev->mt_info.distance##N[i]; \
+              int32_t abs_n = abs##N[i]; \
+              if (abs_n > max_dim) { \
+                if ((now_n >> 31) != max_n_symbol) { \
+                  pinch_var = true; \
+                } \
+              } \
+            } \
+  } while(0)
+
+        if (max_x_abs > dev->mtPalm || max_y_abs > dev->mtPalm) {
+          int valid_palm = (dev->mtPalm >> 2) + 1;
+          if (valid_palm < 5)
+            valid_palm = 5;
+          int pinch_palm = (valid_palm >> 1) - 1;
+          bool valid_test = false;
+          int test_valid_fingers = 0;
+          uint8_t first_slot = dev->mt_info.mtChangedSlot[0];
+          uint32_t time_interval =
+              (ev->input_event_sec - dev->change_time[first_slot].tv_sec) * 1000000 +
+              (ev->input_event_usec - dev->change_time[first_slot].tv_usec);
+          if (!MT_IN_GAME_MODE(dev) && li_touch_support) {
+            if ((dev->mt_info.event_times < 2 && dev->mt_info.fingerMaxNum > 1 && time_interval < (TOUCH_CLICK_DELAY << 1)) ||
+                (dev->mt_info.fingersNum == 2 && dev->mt_info.event_times > 1 && dev->mt_info.fingerMaxNum < 4)) {
+              for(int s = 1; s < slots_count; s++) {
+                uint8_t si = slots[s];
+                if ((absX[si] + absY[si]) < valid_palm)
+                  break;
+                test_valid_fingers++;
+              }
+              if ((1 + test_valid_fingers) != dev->mt_info.fingersNum)
+                goto interrupt_touch_syn;
+              else
+                valid_test = true;
+            }
+          }
+
+          if (valid_test) {
+            if (max_x_abs > max_y_abs) {
+              TEST_DISTANCES_FOR_PINCH(X, pinch_action, slots);
+            }
+            else {
+              TEST_DISTANCES_FOR_PINCH(Y, pinch_action, slots);
+            }
+            // check if pinch guesture;
+            if (slots_count == 2 || slots_count == 3) {
+              uint32_t last_interval =
+                  (dev->change_time[first_slot].tv_sec - dev->last_change_time[first_slot].tv_sec) * 1000000 +
+                  (dev->change_time[first_slot].tv_usec - dev->last_change_time[first_slot].tv_usec);
+              uint8_t fir_slot = 0;
+              uint8_t sec_slot = 1;
+              uint8_t others[2];
+              if (slots_count == 3) {
+                swipe_action = true;
+/*
+                int32_t total_distance = 0;
+                for(int s = 0; s < slots_count; s++) {
+                  total_distance += absX[slots[s]];
+                  total_distance += absY[slots[s]];
+                }
+                if ((total_distance << 9) > time_interval)
+                  swipe_action = true;
+                else if ((total_distance << 10) > time_interval) {
+                  if ((dev->last_events & MT_EVENT_FLAG_DRAGIN) == 0 || last_interval > (TOUCH_CLICK_WAIT << 1))
+                    swipe_action = true;
+                }
+*/
+                if (dev->mt_info.slotValueY[slots[0]] > dev->mt_info.slotValueY[slots[1]]) {
+                  others[0] = 1;
+                  if (dev->mt_info.slotValueY[slots[0]] > dev->mt_info.slotValueY[slots[2]])
+                    sec_slot = 0;
+                  else
+                    sec_slot = 2;
+                }
+                else {
+                  others[0] = 0;
+                  if (dev->mt_info.slotValueY[slots[1]] > dev->mt_info.slotValueY[slots[2]])
+                    sec_slot = 1;
+                  else
+                    sec_slot = 2;
+                }
+                others[1] = sec_slot == 2 ? (others[0] ^ 1) : 2;
+                if (dev->mt_info.slotValueY[slots[others[1]]] > dev->mt_info.slotValueY[slots[others[0]]])
+                  fir_slot = others[0];
+                else
+                  fir_slot = others[1];
+              }
+              bool is_pinch = test_pinch_palm(dev->mt_info.slotValueX[slots[fir_slot]] - dev->mt_info.distanceX[slots[fir_slot]], dev->mt_info.slotValueY[slots[fir_slot]] - dev->mt_info.distanceY[slots[fir_slot]],
+                  dev->mt_info.slotValueX[slots[sec_slot]] - dev->mt_info.distanceX[slots[sec_slot]], dev->mt_info.slotValueY[slots[sec_slot]] - dev->mt_info.distanceY[slots[sec_slot]],
+                                              dev->mt_info.slotValueX[slots[fir_slot]], dev->mt_info.slotValueY[slots[fir_slot]],
+                                              dev->mt_info.slotValueX[slots[sec_slot]], dev->mt_info.slotValueY[slots[sec_slot]]);
+              pinch_action = is_pinch ? true : pinch_action;
+              bool clear_event = test_scroll_or_pinch(dev->mt_info.slotValueX[slots[fir_slot]] - dev->mt_info.distanceX[slots[fir_slot]], dev->mt_info.slotValueY[slots[fir_slot]] - dev->mt_info.distanceY[slots[fir_slot]],
+                                   dev->mt_info.slotValueX[slots[fir_slot]], dev->mt_info.slotValueY[slots[fir_slot]],
+                  dev->mt_info.slotValueX[slots[sec_slot]] - dev->mt_info.distanceX[slots[sec_slot]], dev->mt_info.slotValueY[slots[sec_slot]] - dev->mt_info.distanceY[slots[sec_slot]],
+                                   dev->mt_info.slotValueX[slots[sec_slot]], dev->mt_info.slotValueY[slots[sec_slot]], &pinch_action);
+              if (!clear_event && last_interval < (TOUCH_CLICK_WAIT << 1)) {
+                if ((dev->last_events & MT_EVENT_FLAG_MOVING) == MT_EVENT_FLAG_SCROLL)
+                  pinch_action = false;
+                else if ((dev->last_events & MT_EVENT_FLAG_MOVING) == MT_EVENT_FLAG_PINCHS && slots_count == 2)
+                  pinch_action = true;
+              }
+            }
+            else if (slots_count > 3) {
+              swipe_action = true;
+            }
+          }
+
+          int32_t directX = get_average_finger_slotvalue(totalX, slots_count);
+          int32_t directY = get_average_finger_slotvalue(totalY, slots_count);
+          int absdx = abs(directX);
+          int absdy = abs(directY);
+          if (absdx > (absdy + (absdy >> 2)) || absdx < (absdy - (absdy >> 2))) {
+            if (absdx > absdy)
+              directY = 0;
+            else
+              directX = 0;
+          }
+          direction = (((directX > 0) - (directX < 0)) << 16) | (((directY > 0) - (directY < 0)) & 0x0000FFFF);
+
+          for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
+            int dx = dev->mt_info.distanceX[i];
+            int dy = dev->mt_info.distanceY[i];
+            dev->mt_info.distanceX[i] = dx == 0 ? 0 : (dx >> 3);
+            dev->mt_info.distanceY[i] = dy == 0 ? 0 : (dy >> 3);
+          }
           if (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[index])) {
-            index = mindex;
+            index = slots[0];
           }
-          int advise_fingers = (dev->mt_info.fingerMaxNum > MT_EVENT_THR_FINGER ||
-                                corrupt_fingers > 0) ? MT_EVENT_ONE_FINGER : dev->mt_info.fingersNum;
-          mt_down_event_moving_handle (dev->event_id, dev, advise_fingers);
+
+          bool force_one = (dev->mt_info.fingerMaxNum > MT_EVENT_THR_FINGER &&
+                            dev->mt_info.event_times > 1) ||
+                           (corrupt_fingers > 0);
+          int advise_fingers = force_one ?  MT_EVENT_ONE_FINGER : dev->mt_info.fingersNum;
+          mt_down_event_moving_handle (dev->event_id, dev, advise_fingers, pinch_action || swipe_action);
         }
+#undef TEST_DISTANCES_FOR_PINCH
+        goto interrupt_touch_syn;
       }
+      memset(dev->mt_info.distanceX, 0, sizeof(dev->mt_info.distanceX));
+      memset(dev->mt_info.distanceY, 0, sizeof(dev->mt_info.distanceY));
+
+interrupt_touch_syn:;
     }
 
     if (not_handle_mouse_motion_var && fakeGrab) {
@@ -1413,41 +1621,96 @@ static bool evdev_handle_event(struct input_event *ev, struct input_device *dev)
         }
       }
       else {
+        uint8_t index = dev->mt_info.mtSlot;
         switch (ev->code) {
         case ABS_MT_TRACKING_ID:;
-          uint32_t index = dev->mt_info.mtSlot;
-          dev->mt_info.mtChangeSlot = index;
           // record touch time
           dev->last_change_time[index].tv_sec = dev->change_time[index].tv_sec;
           dev->last_change_time[index].tv_usec = dev->change_time[index].tv_usec;
           dev->change_time[index].tv_sec = ev->input_event_sec;
           dev->change_time[index].tv_usec = ev->input_event_usec;
-          if ((dev->mt_info.slotValueX[index] & dev->mt_info.slotValueY[index]) == 0)
-            dev->events |= MT_EVENT_FLAG_CORRUPT;
+          memset(dev->mt_info.distanceX, 0, sizeof(dev->mt_info.distanceX));
+          memset(dev->mt_info.distanceY, 0, sizeof(dev->mt_info.distanceY));
+          if ((dev->mt_info.slotValueX[index] & dev->mt_info.slotValueY[index]) == 0) {
+#define MT_FIX_DIM(device, outindex, DES, SRC) \
+  do { \
+            if (device->mt_info.slotValue##DES[outindex] == 0) { \
+              if (abs(device->last##SRC[outindex] - device->mt_info.slotValue##SRC[outindex]) < ((device->mtPalm << 2) + (device->mtPalm << 1))) { \
+                device->mt_info.slotValue##DES[outindex] = device->last##DES[outindex]; \
+              } \
+              else { \
+                for (int i = 0; i < device->mt_info.fingerMaxNum; i++) { \
+                  if (abs(device->last##SRC[i] - device->mt_info.slotValue##SRC[outindex]) < ((device->mtPalm << 2) + (device->mtPalm << 1))) { \
+                    device->mt_info.slotValue##DES[outindex] = device->last##DES[i]; \
+                    break; \
+                  } \
+                } \
+              } \
+            } \
+  } while(0)
+            MT_FIX_DIM(dev, index, X, Y);
+            MT_FIX_DIM(dev, index, Y, X);
+#undef MT_FIX_DIM
+          }
+#define MT_ADD_CHANGED_SLOT(changedsite) \
+            if (changedsite == 0) { \
+              memset(dev->mt_info.mtChangedSlot, 0, sizeof(dev->mt_info.mtChangedSlot)); \
+              cslot_num = 0; \
+            } \
+            dev->mt_info.mtChangedSlot[cslot_num] = index; \
+            dev->mt_info.mtChangedSlot[MAX_MT_TOUCH_FINGER] = (cslot_num + 1); \
+            changedsite++
+
+          int cslot_num = dev->mt_info.mtChangedSlot[MAX_MT_TOUCH_FINGER];
           if (ev->value == -1) {
-            // clean var
-            dev->mt_info.slotValueX[index] = 0;
-            dev->mt_info.slotValueY[index] = 0;
-            dev->mt_info.up_finger_num++;
+
+            MT_ADD_CHANGED_SLOT(dev->mt_info.up_finger_num);
+            dev->mt_info.down_finger_num = 0;
             if (dev->mt_info.fingersNum > 0)
               dev->mt_info.fingersNum--;
+
+            // test slot state
+            int palm = (dev->mtPalm << 1);
+            uint32_t time_interval =
+                (dev->change_time[index].tv_sec - dev->last_change_time[index].tv_sec) * 1000000 +
+                (dev->change_time[index].tv_usec - dev->last_change_time[index].tv_usec);
+            if (time_interval > (TOUCH_CLICK_WAIT) ||
+                (abs(dev->lastX[index] - dev->mt_info.slotValueX[index]) > palm ||
+                 abs(dev->lastY[index] - dev->mt_info.slotValueY[index]) > palm) ||
+                (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[index]) && dev->mt_info.slotValueY[index] != 0) ||
+                (dev->mt_info.slotValueY[index] == 0 && dev->mt_info.up_finger_num == 1 && dev->mt_info.fingersNum == 0))
+              dev->events |= MT_EVENT_FLAG_CORRUPT;
+
+            // reset slot
+            dev->lastX[index] = dev->mt_info.slotValueX[index];
+            dev->lastY[index] = dev->mt_info.slotValueY[index];
+            dev->mt_info.slotValueX[index] = 0;
+            dev->mt_info.slotValueY[index] = 0;
+
             if (dev->mt_info.fingersNum == 0)
               mt_up_event_trigger_handle(dev->event_id, dev);
             else
               loop_add_timer_oneshot(&dev->event_id, &mt_up_event_trigger_handle, NOTE_USECONDS, MT_TOUCH_EVENT_DELAY, dev);
           }
           else {
+            dev->lastX[index] = dev->mt_info.slotValueX[index];
+            dev->lastY[index] = dev->mt_info.slotValueY[index];
+
             if (dev->mt_info.fingerMaxNum == 0)
               dev->mt_info.fingerMaxNum = 1;
             dev->mt_info.fingersNum++;
-            dev->mt_info.down_finger_num++;
+
+            MT_ADD_CHANGED_SLOT(dev->mt_info.down_finger_num);
+            dev->mt_info.up_finger_num = 0;
+
+            if (MT_TEST_INVALID_Y(dev, dev->mt_info.slotValueY[index]) && dev->mt_info.slotValueY[index] != 0)
+              dev->events |= MT_EVENT_FLAG_CORRUPT;
+
             loop_add_timer_oneshot(&dev->event_id, &mt_down_event_trigger_handle, NOTE_USECONDS, MT_TOUCH_EVENT_DELAY, dev);
 
             // for game mode
             {
               if (MT_TEST_IN_VIRTUAL_AREA(dev, dev->mt_info.slotValueY[index]) && dev->mt_info.slotValueX[index] != 0) {
-                dev->events |= MT_EVENT_FLAG_CORRUPT;
-                dev->events &= ~MT_EVENT_FLAG_CORRUPT_CANCEL;
                 if (dev->mt_info.slotValueX[index] > (dev->mtVirtualBoundaryX)) {
                   if ((events & MT_EVENT_FLAG_RPRESS) != (MT_EVENT_FLAG_BUTTON << MT_EVENT_BIT_RPRESS)) {
                     dev->events &= ~MT_EVENT_FLAG_RPRESS;
@@ -1471,13 +1734,7 @@ static bool evdev_handle_event(struct input_event *ev, struct input_device *dev)
               }
             }
           }
-
-          for (int i = 0; i < dev->mt_info.fingerMaxNum; i++) {
-            dev->mt_info.distanceX[i] = 0;
-            dev->mt_info.distanceY[i] = 0;
-            dev->mt_info.lastX[i] = dev->mt_info.slotValueX[i];
-            dev->mt_info.lastY[i] = dev->mt_info.slotValueY[i];
-          }
+#undef MT_ADD_CHANGED_SLOT
           break;
         case ABS_MT_SLOT:
           if (dev->mt_info.fingerMaxNum < (ev->value + 1)) {
@@ -1486,14 +1743,22 @@ static bool evdev_handle_event(struct input_event *ev, struct input_device *dev)
           dev->mt_info.mtSlot = ev->value;
           break;
         case ABS_MT_POSITION_X:
-          if (abs(ev->value) > dev->mtXMax)
+          if (ev->value > dev->mtXMax)
             break;
-          dev->mt_info.slotValueX[dev->mt_info.mtSlot] = ev->value;
+          int32_t dim_x = dev->mt_info.slotValueX[index];
+          if (dim_x != 0) {
+            dev->mt_info.distanceX[index] += (ev->value - dim_x);
+          }
+          dev->mt_info.slotValueX[index] = ev->value;
           break;
         case ABS_MT_POSITION_Y:
-          if (abs(ev->value) > dev->mtYMax)
+          if (ev->value > dev->mtYMax)
             break;
-          dev->mt_info.slotValueY[dev->mt_info.mtSlot] = ev->value;
+          int32_t dim_y = dev->mt_info.slotValueY[index];
+          if (dim_y != 0) {
+            dev->mt_info.distanceY[index] += (ev->value - dim_y);
+          }
+          dev->mt_info.slotValueY[index] = ev->value;
           break;
         }
       }
@@ -2117,6 +2382,11 @@ void evdev_map(char* device) {
 }
 
 void evdev_start() {
+
+  if (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) {
+    li_touch_support = true;
+  }
+
   // After grabbing, the only way to quit via the keyboard
   // is via the special key combo that the input handling
   // code looks for. For this reason, we wait to grab until

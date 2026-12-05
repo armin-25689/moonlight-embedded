@@ -130,8 +130,8 @@ static int x11_handler(uintptr_t fd, void *data) {
             keyboard_modifiers &= ~modifier;
         }
 
-        if ((keyboard_modifiers & ACTION_MODIFIERS) == ACTION_MODIFIERS && event.type == KeyPress) {
-          if (modifier != 0 && inputing) {
+        if (keyboard_modifiers == ACTION_MODIFIERS && event.type == KeyPress) {
+          if ((modifier & (MODIFIER_ALT | MODIFIER_CTRL)) && inputing) {
             wait_key_release = true;
           }
           else {
@@ -139,7 +139,13 @@ static int x11_handler(uintptr_t fd, void *data) {
             break;
           }
         }
-        else if (wait_key_release && keyboard_modifiers == 0 && event.type == KeyRelease) {
+        else if (wait_key_release) {
+          if (event.type != KeyRelease) {
+            RESET_KEY_MONITOR;
+            break;
+          }
+          if (keyboard_modifiers != 0)
+            break;
           wait_key_release = false;
           if (grabbed) {
             RESET_INPUT;
