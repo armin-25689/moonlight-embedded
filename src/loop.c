@@ -323,6 +323,10 @@ void loop_notify (uintptr_t ident, uint32_t udata) {
 }
 
 void loop_add_window_notify(Fd_Handler handler) {
+  if (loop_window_ident != 0)
+    loop_remove_ident(loop_window_ident, EVFILT_USER);
+  loop_window_ident = 0;
+
   return loop_add_notify(&loop_window_ident, handler);
 }
 

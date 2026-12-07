@@ -637,11 +637,14 @@ static void drm_export_buffer(struct Source_Buffer_Info buffers[MAX_FB_NUM], int
 
 static void drm_switch_vt(struct WINDOW_OP *op, int flags) {
   struct timespec wait = { .tv_sec = 0 };
-  if (op->switch_vt > 0) {
+  int vtcode = flags & VTSWITCHCODE;
+  if (drm_fd < 0)
+    return;
+  if (vtcode > 0) {
     if (tty_stat.index < 0) return;
-    if (tty_stat.index == (op->switch_vt - 1)) {
+    if (tty_stat.index == (vtcode - 1)) {
       if (tty_stat.out) {
-        if (op->from_display_server)
+        if (flags & FROMDISPLAY)
           usleep(1000000);
         else {
           wait.tv_nsec = fps_time * 2;

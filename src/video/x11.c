@@ -24,11 +24,15 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#ifdef HAVE_X11_XSS
+#include <X11/extensions/scrnsaver.h>
+#endif
 
 #include "display.h"
 #include "video.h"
 #include "video_internal.h"
 #include "../input/x11.h"
+#include "../loop.h"
 
 static Display *display = NULL;
 static Window window;
@@ -148,18 +152,26 @@ static void x_setup_post(void *data) {
   if (offset != 0) {
     XMoveWindow(display, window, offset >> 16, offset & 0x0000FFFF);
   }
-  x11_input_receive_window_fd (wp->fd_p);
 
   return;
 }
 static void x_change_cursor(struct WINDOW_OP *op, int flags) {
-  if (flags & INPUTING) {
+  if (display == NULL)
+    return;
+  if (op->flags & INPUTING) {
     x11_change_input_stat(op->inputing);
-    if ((flags & HIDE_CURSOR) && !op->hide_cursor && !op->inputing)
+    if ((op->flags & HIDE_CURSOR) && !op->hide_cursor && !op->inputing)
       x11_keep_display_cursor(true);
-    else if ((flags & HIDE_CURSOR) && op->hide_cursor)
+    else if ((op->flags & HIDE_CURSOR) && op->hide_cursor)
       x11_keep_display_cursor(false);
   }
+#ifdef HAVE_X11_XSS
+  int gamepadevent = flags & (HASGAMEPAD | NOGAMEPAD);
+  if (gamepadevent > 0) {
+    XScreenSaverSuspend(display, gamepadevent == HASGAMEPAD ? true : false);
+    XFlush(display);
+  }
+#endif
 
   return;
 }

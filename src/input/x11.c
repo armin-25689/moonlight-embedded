@@ -49,7 +49,6 @@ static Display **dis_ptr;
 static Window window;
 static int displayFd = -1;
 static Atom wm_deletemessage;
-static int *window_fd = NULL;
 
 static int x_display_width = 0;
 static int x_display_height = 0;
@@ -77,8 +76,7 @@ static int x11_handler(uintptr_t fd, void *data) {
       semi_width = (int)x_display_width / 2;
       semi_height = (int)x_display_height / 2;
       const evwcode window_size_changed = WINDOWSIZECHANGED;
-      if (window_fd && *window_fd >= 0)
-        write(*window_fd, &window_size_changed, sizeof(window_size_changed));
+      loop_notify_window(window_size_changed);
       break;
     case DestroyNotify:
       grab_window(E_UNGRAB_WINDOW);
@@ -186,8 +184,7 @@ static void x_destroy_vars (uintptr_t fd, void *data) {
   display = NULL;
   *dis_ptr = NULL;
   const evwcode quitcode = QUITCODE;
-  if (window_fd && *window_fd >= 0)
-    write(*window_fd, &quitcode, sizeof(quitcode));
+  loop_notify_window(quitcode);
 }
 
 void x11_input_init(Display* *x11_display, Window x11_window, int width, int height) {
@@ -236,10 +233,6 @@ void x11_change_input_stat (bool isinput) {
 void x11_keep_display_cursor (bool isdisplay) {
   keep_display_cursor = isdisplay;
   XDefineCursor(display, window, isdisplay ? 0 : cursor);
-}
-
-void x11_input_receive_window_fd (int *fd) {
-  window_fd = fd;
 }
 
 void x11_report_size(int *w, int *h) {

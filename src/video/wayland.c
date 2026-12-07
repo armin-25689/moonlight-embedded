@@ -168,7 +168,6 @@ struct m_ratio {
 static int offset_x = 0, offset_y = 0;
 static int display_width = 0, display_height = 0;
 static int output_width = 0, output_height = 0;
-static int *window_op_fd_p = NULL;
 static uint32_t pointerSerial = 0;
 static struct m_ratio scale_factor = { .num = 1, .den = 1 };
 static struct m_ratio fractionalScale = {0};
@@ -474,8 +473,7 @@ static const struct wl_registry_listener registry_listener= {
 };
 
 static void window_close(void *data, struct xdg_toplevel *xdg_toplevel) {
-  evwcode quitCode = QUITCODE;
-  write(*window_op_fd_p, &quitCode, sizeof(quitCode));
+  loop_notify_window(QUITCODE);
 }
 
 static void window_configure(void *data,
@@ -631,7 +629,6 @@ static void wl_setup_post(void *data) {
     //XMoveWindow(display, window, offset >> 16, offset & 0x0000FFFF);
   }
 
-  window_op_fd_p = wp->fd_p;
   wl_surface_commit(wlsurface);
   wl_display_roundtrip(wl_display);
 }
@@ -758,7 +755,9 @@ static void wl_get_resolution(int *width, int *height, bool isfullscreen) {
 }
 
 static void wl_change_cursor(struct WINDOW_OP *op, int flags) {
-  if (flags & HIDE_CURSOR) {
+  if (wl_display == NULL)
+    return;
+  if (op->flags & HIDE_CURSOR) {
     if (op->hide_cursor) {
       if (wl_pointer != NULL && pointerSerial != 0) {
         MV_CURSOR(last_x < 0 ? 0 : last_x, last_y < 0 ? 0 : last_y, last_x, last_y, wl_pointer, NULL, pointerSerial);
@@ -767,7 +766,7 @@ static void wl_change_cursor(struct WINDOW_OP *op, int flags) {
       // noting
     }
   }
-  if (flags & INPUTING) {
+  if (op->flags & INPUTING) {
     inputing = op->inputing;
     if (!inputing) {
       UNGRAB_WINDOW;

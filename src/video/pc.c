@@ -63,7 +63,6 @@ static struct Image_Pool image_pools = {0};
 static void *display = NULL;
 static void *window = NULL;
 
-static int windowpipefd[2];
 static const evwcode quitstate = QUITCODE;
 
 static int display_width = 0, display_height = 0;
@@ -140,57 +139,30 @@ static void clear_threads() {
 }
 
 static int window_op_handle (uintptr_t pipefd, void *data) {
-  evwcode getedCode = 0;
+  evwcode getedCode = atomic_fetch_and((atomic_uint *)data, 0);
   struct WINDOW_OP op = {0};
-  int flags = 0;
+  if (getedCode == 0)
+    return LOOP_OK;
 
-  while (read(pipefd, &getedCode, sizeof(getedCode)) > 0);
-  evwcode opCode = getedCode & (~0xC0);
-  switch (opCode) {
-  case WINDOWSIZECHANGED:
+  if (getedCode & QUITCODE) {
+    return LOOP_RETURN;
+  }
+  else if (getedCode & WINDOWSIZECHANGED) {
     pthread_mutex_lock(&threads.mutex);
     disPtr->display_get_resolution(&display_width, &display_height, false);
     display_feedback = NEED_CHANGE_WINDOW_SIZE;
     pthread_mutex_unlock(&threads.mutex);
-    return LOOP_OK;
-  case QUITCODE:
-    return LOOP_RETURN;
-#if defined(HAVE_WAYLAND) || defined(HAVE_X11)
-  case GRABCODE:
-  case FAKEGRABCODE:
-    flags |= (INPUTING | HIDE_CURSOR);
-    op.hide_cursor = true;
-    if (opCode == FAKEGRABCODE)
-      op.inputing = true;
-    break;
-  case UNGRABCODE:
-  case UNFAKEGRABCODE:
-    flags |= ((opCode == UNGRABCODE ? INPUTING : 0) | HIDE_CURSOR);
-    if (opCode == UNFAKEGRABCODE)
-      op.inputing = true;
-    break;
-#endif
-#if defined(HAVE_DRM)
-  case VTF1CODE:
-  case VTF2CODE:
-  case VTF3CODE:
-  case VTF4CODE:
-  case VTF5CODE:
-  case VTF6CODE:
-  case VTF7CODE:
-  case VTF8CODE:
-  case VTF9CODE:
-  case VTFACODE:
-  case VTFBCODE:
-  case VTFCCODE:
-    op.switch_vt = opCode;
-    if (getedCode & FROMDISPLAY)
-      op.from_display_server = true;
-    break;
-#endif
   }
+  if (getedCode & (UNFAKEGRABCODE | FAKEGRABCODE))
+    op.inputing = true;
+  if (getedCode & (GRABCODE | FAKEGRABCODE)) {
+    op.hide_cursor = true;
+    op.flags |= (INPUTING | HIDE_CURSOR);
+  }
+  if (getedCode & (UNFAKEGRABCODE | UNGRABCODE))
+    op.flags |= (((getedCode & UNGRABCODE) ? INPUTING : 0) | HIDE_CURSOR);
 
-  disPtr->display_modify_window(&op, flags);
+  disPtr->display_modify_window(&op, getedCode);
 
   return LOOP_OK;
 }
@@ -338,7 +310,7 @@ static void* frame_handler (void *data) {
   done = true;
   sem_post(&threads.display_sem);
   pthread_mutex_lock(&threads.mutex);
-  write(windowpipefd[1], &quitstate, sizeof(quitstate));
+  loop_notify_window(quitstate);
   pthread_mutex_unlock(&threads.mutex);
 
   return NULL;
@@ -397,7 +369,7 @@ display_exit:
   done = true;
   sem_post(&threads.decoder_sem);
   pthread_mutex_lock(&threads.mutex);
-  write(windowpipefd[1], &quitstate, sizeof(quitstate));
+  loop_notify_window(quitstate);
   pthread_mutex_unlock(&threads.mutex);
 
   return NULL;
@@ -502,7 +474,7 @@ static void* decoder_thread(void *data) {
   done = true;
   sem_post(&threads.render_sem);
   pthread_mutex_lock(&threads.mutex);
-  write(windowpipefd[1], &quitstate, sizeof(quitstate));
+  loop_notify_window(quitstate);
   pthread_mutex_unlock(&threads.mutex);
 
   return NULL;
@@ -696,12 +668,7 @@ int x11_setup(int videoFormat, int width, int height, int redrawRate, void* cont
     }
   }
 
-  if (pipe(windowpipefd) == -1) {
-    fprintf(stderr, "Can't create communication channel between threads\n");
-    return -2;
-  }
-  loop_add_fd0(windowpipefd[0], &window_op_handle, 0);
-  fcntl(windowpipefd[0], F_SETFL, O_NONBLOCK);
+  loop_add_window_notify(&window_op_handle);
 
   memset(renderPtr->images, 0, sizeof(struct Render_Image) * MAX_FB_NUM);
 
@@ -723,12 +690,10 @@ int x11_setup(int videoFormat, int width, int height, int redrawRate, void* cont
     renderPtr->images[i].index = i;
   }
 
-  evdev_trans_op_fd(windowpipefd[1]);
   if (strcmp(disPtr->name, "x11") == 0 || strcmp(disPtr->name, "wayland") == 0)
     evdev_pass_mouse_mode(true);
 
   struct _WINDOW_PROPERTIES window_properties = {0};
-  window_properties.fd_p = &windowpipefd[1];
   window_properties.configure = &window_configure;
   disPtr->display_setup_post((void *)&window_properties);
 
@@ -768,14 +733,6 @@ int x11_setup_vaapi(int videoFormat, int width, int height, int redrawRate, void
 
 void x11_cleanup() {
   clear_threads();
-  if (windowpipefd[1] > 0) {
-    evdev_trans_op_fd(-1);
-    loop_remove_fd(windowpipefd[0]);
-    close(windowpipefd[1]);
-    close(windowpipefd[0]);
-    windowpipefd[1] = -1;
-    windowpipefd[0] = -1;
-  }
 
   if (renderPtr) {
     struct Render_Image *image = &renderPtr->images[0];

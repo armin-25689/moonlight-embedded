@@ -69,7 +69,6 @@
 #define MT_EVENT_FLAG_CORRUPT 0x01000000
 #define MT_EVENT_FLAG_CLEAN MT_EVENT_FLAG_PRESS
 
-static int keyboardpipefd = -1;
 static const evwcode quitstate = QUITCODE;
 static const evwcode grabcode = GRABCODE;
 static const evwcode ungrabcode = UNGRABCODE;
@@ -265,11 +264,7 @@ static int evdev_get_map(int* map, int length, int value) {
 static void fake_grab_window() {
   fakeGrab = true;
   sync_input_state(true);
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-  if (keyboardpipefd > -1) {
-    write(keyboardpipefd, &fakegrabcode, sizeof(fakegrabcode));
-  }
-#endif
+  loop_notify_window(fakegrabcode);
 }
 
 static short keystatlist[0xFF] = {0};
@@ -402,6 +397,9 @@ static inline bool test_evdevice_node_path (struct input_device *list_device, co
       if (device->controllerId >= 0) { \
         gpNumForCheck--; \
         evdev_gamepads--; \
+        if (gpNumForCheck <= 0) { \
+          loop_notify_window(NOGAMEPAD); \
+        } \
         assignedControllerIds &= ~(1 << device->controllerId); \
         LiSendMultiControllerEvent(device->controllerId, assignedControllerIds, 0, 0, 0, 0, 0, 0, 0); \
       } \
@@ -528,6 +526,7 @@ static void send_controller_arrival(struct input_device *dev) {
   // for check gamepad num
   gpNumForCheck++;
   evdev_gamepads++;
+  loop_notify_window(HASGAMEPAD);
 
   switch (libevdev_get_id_vendor(dev->dev)) {
   case 0x045e: // Microsoft
@@ -1333,7 +1332,7 @@ interrupt_touch_syn:;
           if (dev->modifiers == (MODIFIER_ALT | MODIFIER_CTRL))
             passkey |= FROMDISPLAY;
 
-          write(keyboardpipefd, &passkey, sizeof(passkey));
+          loop_notify_window(passkey);
           break;
         }
       }
@@ -1363,11 +1362,7 @@ interrupt_touch_syn:;
         return true;
       } else if (waitingToExitOnModifiersUp && dev->modifiers == 0) {
         freeallkey();
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-        if (keyboardpipefd > -1) {
-          write(keyboardpipefd, &quitstate, sizeof(quitstate));
-        }
-#endif
+        loop_notify_window(quitstate);
         grab_window(E_UNGRAB_WINDOW);
         return false;
       }
@@ -1850,11 +1845,7 @@ interrupt_touch_syn:;
   }
 
   if (gamepadModified && (dev->buttonFlags & QUIT_BUTTONS) == QUIT_BUTTONS) {
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-    if (keyboardpipefd > -1) {
-      write(keyboardpipefd, &quitstate, sizeof(quitstate));
-    }
-#endif
+    loop_notify_window(quitstate);
     if (dev->controllerId >= 0)
       LiSendMultiControllerEvent(dev->controllerId, assignedControllerIds, 0, 0, 0, 0, 0, 0, 0);
     return false;
@@ -2507,16 +2498,8 @@ void grab_window(enum grabWindowRequest grabstat) {
   isGrabed =  grabstat == E_GRAB_WINDOW ? E_GRAB_WINDOW : E_UNGRAB_WINDOW;
 
   if (lastInputStat != isInputing) {
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-    if (keyboardpipefd > -1) {
-      write(keyboardpipefd, grabstat != E_GRAB_WINDOW ? &ungrabcode : &grabcode, sizeof(grabcode));
-    }
-#endif
+    loop_notify_window(grabstat != E_GRAB_WINDOW ? ungrabcode : grabcode);
   }
-}
-
-void evdev_trans_op_fd(int pipefd) {
-  keyboardpipefd = pipefd;
 }
 
 void evdev_switch_mouse_mode(bool handled_by_window) {
@@ -2576,6 +2559,7 @@ static void send_controller_arrival_sdl(PGAMEPAD_STATE state) {
   unsigned char type = LI_CTYPE_UNKNOWN;
   // for check gamepad num
   gpNumForCheck++;
+  loop_notify_window(HASGAMEPAD);
   SDL_PropertiesID props = SDL_GetGamepadProperties(state->controller);
 
   for (int i = 0; i < SDL_arraysize(SDL_TO_LI_BUTTON_MAP); i++) {
@@ -2695,6 +2679,8 @@ static void remove_gamepad(SDL_JoystickID sdl_id) {
       sdl_gamepads--;
       // for check gamepad num
       gpNumForCheck--;
+      if (gpNumForCheck <= 0)
+        loop_notify_window(NOGAMEPAD);
       break;
     }
   }
@@ -2841,19 +2827,11 @@ static int x11_sdl_event_handle(void *pointer) {
   while (!done && SDL_WaitEvent(&event)) {
     switch (x11_sdlinput_handle_event(&event)) {
     case SDL_QUIT_APPLICATION:
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-      if (keyboardpipefd > -1) {
-        write(keyboardpipefd, &quitstate, sizeof(quitstate));
-      }
-#endif
+      loop_notify_window(quitstate);
       return 0;
     default:
       if (event.type == SDL_EVENT_QUIT) {
-#if defined(HAVE_X11) || defined(HAVE_WAYLAND) || defined(HAVE_DRM)
-        if (keyboardpipefd > -1) {
-          write(keyboardpipefd, &quitstate, sizeof(quitstate));
-        }
-#endif
+        loop_notify_window(quitstate);
         return 0;
       }
       break;
