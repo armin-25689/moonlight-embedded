@@ -38,7 +38,6 @@
 #include <client.h>
 #include <discover.h>
 
-#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -508,21 +507,29 @@ int main(int argc, char* argv[]) {
 
     stream(&server, &config, system);
   } else if (strcmp("pair", config.action) == 0) {
-    char pin[5];
+    char pin_buf[5];
+    char* generated_pin = NULL;
+    char* pin;
     if (config.pin > 0 && config.pin <= 9999) {
-      sprintf(pin, "%04d", config.pin);
+      sprintf(pin_buf, "%04d", config.pin);
+      pin = pin_buf;
     } else {
-      srand((unsigned)time(NULL));
-      sprintf(pin, "%04d", (unsigned)rand() % 9999 + 1);
+      generated_pin = LiGeneratePairingPin();
+      if (generated_pin == NULL) {
+        fprintf(stderr, "Failed to generate pairing PIN\n");
+        exit(-1);
+      }
+      pin = generated_pin;
     }
     printf("Please enter the following PIN on the target PC: %s\n", pin);
     fflush(stdout);
-    if (gs_pair(&server, &pin[0]) != GS_OK) {
+    if (gs_pair(&server, pin) != GS_OK) {
       fprintf(stderr, "Failed to pair to server: %s\n", gs_error);
     } else {
       printf("Succesfully paired\n");
       printf("Note: Use Ctrl+Alt+Shift+Q to quit streaming.\n");
     }
+    LiFreePairingPin(generated_pin);
   } else if (strcmp("unpair", config.action) == 0) {
     if (gs_unpair(&server) != GS_OK) {
       fprintf(stderr, "Failed to unpair to server: %s\n", gs_error);
