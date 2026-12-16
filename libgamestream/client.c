@@ -19,7 +19,6 @@
 
 #include "http.h"
 #include "xml.h"
-#include "mkcert.h"
 #include "client.h"
 #include "errors.h"
 #include "limits.h"
@@ -29,11 +28,13 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <uuid/uuid.h>
@@ -143,6 +144,74 @@ static char* read_file_to_string(FILE* fd) {
   return buf;
 }
 
+static int write_string_to_file(const char* path, const char* data, mode_t mode) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (fd < 0)
+    return -1;
+
+  FILE* file = fdopen(fd, "w");
+  if (file == NULL) {
+    close(fd);
+    return -1;
+  }
+
+  size_t len = strlen(data);
+  bool write_ok = fwrite(data, 1, len, file) == len;
+  bool close_ok = fclose(file) == 0;
+  return (write_ok && close_ok) ? 0 : -1;
+}
+
+static int save_client_keypair(const char* certFile, const char* keyFile, const CLIENT_KEYPAIR* keyPair) {
+  if (keyPair == NULL || keyPair->clientCertPem == NULL || keyPair->clientKeyPem == NULL)
+    return -1;
+
+  if (write_string_to_file(keyFile, keyPair->clientKeyPem, 0600) != 0) {
+    unlink(keyFile);
+    return -1;
+  }
+
+  if (write_string_to_file(certFile, keyPair->clientCertPem, 0644) != 0) {
+    unlink(certFile);
+    unlink(keyFile);
+    return -1;
+  }
+
+  return 0;
+}
+
+static PCLIENT_KEYPAIR generate_client_keypair(void) {
+  const char* key_algo = getenv("CLIENT_KEY_ALGORITHM");
+  const char* key_param = getenv("CLIENT_KEY_PARAMETER");
+
+  if (key_algo != NULL && key_algo[0] != '\0') {
+    const CLIENT_KEYPAIR_CONFIG customConfig = {
+      .algorithm = key_algo,
+      .parameter = key_param,
+    };
+
+    PCLIENT_KEYPAIR keyPair = LiGenerateClientKeyPair(&customConfig);
+    if (keyPair != NULL && keyPair->clientCertPem != NULL && keyPair->clientKeyPem != NULL) {
+      return keyPair;
+    }
+
+    LiFreeClientKeyPair(keyPair);
+    if (key_param != NULL && key_param[0] != '\0') {
+      fprintf(stderr,
+              "Failed to generate custom client key for algorithm %s with parameter %s - falling back to default RSA-4096\n",
+              key_algo,
+              key_param);
+    } else {
+      fprintf(stderr,
+              "Failed to generate custom client key for algorithm %s - falling back to default RSA-4096\n",
+              key_algo);
+    }
+  } else if (key_param != NULL && key_param[0] != '\0') {
+    fprintf(stderr, "Ignoring CLIENT_KEY_PARAMETER without CLIENT_KEY_ALGORITHM: %s\n", key_param);
+  }
+
+  return LiGenerateClientKeyPair(NULL);
+}
+
 static int load_cert(const char* keyDirectory) {
   char certificateFilePath[PATH_MAX];
   snprintf(certificateFilePath, PATH_MAX, "%s/%s", keyDirectory, CERTIFICATE_FILE_NAME);
@@ -158,17 +227,19 @@ static int load_cert(const char* keyDirectory) {
   FILE *fd = fopen(certificateFilePath, "r");
   if (fd == NULL) {
     printf("Generating certificate...");
-    CERT_KEY_PAIR cert = mkcert_generate();
-    if (cert.x509 == NULL || cert.pkey == NULL) {
+    fflush(stdout);
+
+    PCLIENT_KEYPAIR keyPair = generate_client_keypair();
+    if (keyPair == NULL || keyPair->clientCertPem == NULL || keyPair->clientKeyPem == NULL) {
       printf("failed\n");
-      mkcert_free(cert);
+      LiFreeClientKeyPair(keyPair);
       gs_error = "Can't generate certificate";
       return GS_FAILED;
     }
     printf("done\n");
 
-    int save_ret = mkcert_save(certificateFilePath, keyFilePath, cert);
-    mkcert_free(cert);
+    int save_ret = save_client_keypair(certificateFilePath, keyFilePath, keyPair);
+    LiFreeClientKeyPair(keyPair);
     if (save_ret != 0) {
       gs_error = "Can't save certificate";
       return GS_FAILED;
@@ -236,8 +307,9 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
     goto cleanup;
   }
 
-  if (xml_status(data->memory, data->size) == GS_ERROR) {
-    ret = GS_ERROR;
+  int status_ret = xml_status(data->memory, data->size);
+  if (status_ret != GS_OK) {
+    ret = status_ret;
     goto cleanup;
   }
 
@@ -282,9 +354,14 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
   server->serverMajorVersion = atoi(server->serverInfo.serverInfoAppVersion);
   server->isNvidiaSoftware = strstr(stateText, "MJOLNIR") != NULL;
 
-  server->httpsPort = atoi(httpsPortText);
-  if (!server->httpsPort)
-    server->httpsPort = 47984;
+  server->httpsPort = 47984;
+  if (httpsPortText != NULL) {
+    errno = 0;
+    char* endptr = NULL;
+    long parsed_port = strtol(httpsPortText, &endptr, 10);
+    if (errno == 0 && endptr != httpsPortText && *endptr == '\0' && parsed_port > 0 && parsed_port <= 65535)
+      server->httpsPort = (unsigned short)parsed_port;
+  }
 
   if (strstr(stateText, "_SERVER_BUSY") == NULL) {
     // After GFE 2.8, current game remains set even after streaming
@@ -303,6 +380,9 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
 
   if (currentGameText != NULL)
     free(currentGameText);
+
+  if (stateText != NULL)
+    free(stateText);
 
   if (serverCodecModeSupportText != NULL)
     free(serverCodecModeSupportText);
@@ -546,9 +626,8 @@ int gs_applist(PSERVER_DATA server, PAPP_LIST *list) {
            server->httpsPort, unique_id, uuid_str);
   if (http_request(url, data) != GS_OK)
     ret = GS_IO_ERROR;
-  else if (xml_status(data->memory, data->size) == GS_ERROR)
-    ret = GS_ERROR;
-  else if (xml_applist(data->memory, data->size, list) != GS_OK)
+  else if ((ret = xml_status(data->memory, data->size)) == GS_OK &&
+           xml_applist(data->memory, data->size, list) != GS_OK)
     ret = GS_INVALID;
 
   http_free_data(data);

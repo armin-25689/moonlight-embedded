@@ -334,6 +334,18 @@ Connect:
                      -config ~/moonlight/conf -save ~/moonlight/conf \
                      -platform 'vaapi' -yuv444 -codec hevc 192.168.0.1
 
+=head1 SECURITY
+
+Now allow environment variable override of client key attributes.
+Clients that need to connect to legacy GFE servers will need to
+override this on first startup to generate an RSA-2048 key (which
+is all GFE supports) with the following environment variables:
+CLIENT_KEY_ALGORITHM=RSA CLIENT_KEY_PARAMETER=2048
+
+CLIENT_KEY_ALGORITHM=RSA CLIENT_KEY_PARAMETER=4096 generates RSA-4096 keys.
+CLIENT_KEY_ALGORITHM=EC CLIENT_KEY_PARAMETER=P-384 generates ECDSA P-384 keys.
+CLIENT_KEY_ALGORITHM=ML-DSA-65 generates ML-DSA-65 keys (requires OpenSSL 3.5+).
+
 =head1 COMMENTS
 
  Platform 'drm/wayland/software/x11' is decoding with cpu.
