@@ -72,6 +72,7 @@ static struct option long_options[] = {
   {"config", required_argument, NULL, 'o'},
   {"platform", required_argument, NULL, 'p'},
   {"save", required_argument, NULL, 'q'},
+  {"keyalgorithm", required_argument, NULL, 'Q'},
   {"keydir", required_argument, NULL, 'r'},
   {"render_style", required_argument, NULL, 'R'},
   {"remote", required_argument, NULL, 's'},
@@ -231,6 +232,24 @@ static void parse_argument(int c, char* value, PCONFIGURATION config) {
   case 'q':
     config->config_file = value;
     break;
+  case 'Q':;
+    char *keyalstr = strdup(value);
+    int keylen = strlen(keyalstr);
+    if (keylen > 3) {
+      char *colon = strchr(keyalstr, ':');
+      if (colon != NULL && colon != keyalstr && colon[1] != '\0') {
+        *colon = '\0';
+        char *alg = keyalstr;
+        char *par = colon + 1;
+        setenv("CLIENT_KEY_ALGORITHM", alg, 1);
+        setenv("CLIENT_KEY_PARAMETER", par, 1);
+      }
+      else if (colon == NULL) {
+        setenv("CLIENT_KEY_ALGORITHM", keyalstr, 1);
+      }
+    }
+    free(keyalstr);
+    break;
   case 'r':
     strcpy(config->key_dir, value);
     break;
@@ -370,6 +389,7 @@ bool config_file_parse(char* filename, PCONFIGURATION config) {
       }
     }
   }
+  fclose(fd);
   return true;
 }
 
@@ -533,6 +553,9 @@ void config_parse(int argc, char* argv[], PCONFIGURATION config) {
     if (config->yuv444)
       config->stream.bitrate = config->stream.bitrate * 2;
   }
+
+  if (config_file)
+    free(config_file);
 }
 
 void config_clear(PCONFIGURATION config) {
@@ -543,4 +566,7 @@ void config_clear(PCONFIGURATION config) {
     if (fileConfigs[i] != 0)
       free(fileConfigs[i]);
   }
+
+  if (config->mapping != NULL)
+    free(config->mapping);
 }

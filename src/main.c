@@ -265,6 +265,7 @@ static void help() {
   printf("\t-nosops\t\t\tDon't allow GFE to modify game settings\n");
   printf("\t-localaudio\t\tPlay audio locally on the host computer\n");
   printf("\t-surround <5.1/7.1>\tStream 5.1 or 7.1 surround sound\n");
+  printf("\t-keyalgorithm <algorithm[:parameter]>\tSet key algorithm for ssl connection\n");
   printf("\t-keydir <directory>\tLoad encryption keys from directory\n");
   printf("\t-mapping <file>\t\tUse <file> as gamepad mappings configuration file\n");
   printf("\t-platform <system>\tSpecify system used for audio, video and input: rk/software/vaapi/drm_vaapi/wayland_vaapi/drm/wayland (default auto)\n");

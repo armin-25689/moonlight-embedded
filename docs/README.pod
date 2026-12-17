@@ -186,6 +186,11 @@ Enable surround sound instead of stereo.
 Change the directory to save encryption keys to I<DIRECTORY>.
 By default the encryption keys are stored in $XDG_CACHE_DIR/moonlight or ~/.cache/moonlight
 
+=item B<-keyalgorithm> [I<ALGORITHM[:PARAMETER]>]
+
+Force change CLIENT_KEY_ALGORITHM and CLIENT_KEY_PARAMETER to <ALGORITHMS:PARAMETER>.
+For example: 'RSA:4096' 'ML-DSA-65'.
+
 =item B<-mapping> [I<MAPPING>]
 
 Use I<MAPPING> as the mapping file for all inputs.
@@ -345,6 +350,9 @@ CLIENT_KEY_ALGORITHM=RSA CLIENT_KEY_PARAMETER=2048
 CLIENT_KEY_ALGORITHM=RSA CLIENT_KEY_PARAMETER=4096 generates RSA-4096 keys.
 CLIENT_KEY_ALGORITHM=EC CLIENT_KEY_PARAMETER=P-384 generates ECDSA P-384 keys.
 CLIENT_KEY_ALGORITHM=ML-DSA-65 generates ML-DSA-65 keys (requires OpenSSL 3.5+).
+
+CLIENT_KEY_ALGORITHM could be any OpenSSL 3.0+ EVP_PKEY_Q_keygen algorithm name.
+PARAMETER Must be NULL for algorithms that do not accept a parameter.
 
 =head1 COMMENTS
 
