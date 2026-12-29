@@ -55,6 +55,10 @@ const char* gs_error;
 
 #define UUID_STRLEN 37
 
+#define HTTP_SHORT_TIMEOUT_MS 10000
+#define HTTP_CANCEL_TIMEOUT_MS 30000
+#define HTTP_LAUNCH_TIMEOUT_MS 0
+
 static int mkdirtree(const char* directory) {
   char buffer[PATH_MAX];
   char* p = buffer;
@@ -302,7 +306,7 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
     ret = GS_OUT_OF_MEMORY;
     goto cleanup;
   }
-  if (http_request(url, data) != GS_OK) {
+  if (http_request_ex(url, NULL, 0, NULL, HTTP_SHORT_TIMEOUT_MS, NULL, data) != GS_OK) {
     ret = GS_IO_ERROR;
     goto cleanup;
   }
@@ -467,7 +471,7 @@ int gs_unpair(PSERVER_DATA server) {
   uuid_generate_random(uuid);
   uuid_unparse(uuid, uuid_str);
   snprintf(url, sizeof(url), "http://%s%s%s:%u/unpair?uniqueid=%s&uuid=%s", server->ipv6 ? "[" : "", server->serverInfo.address, server->ipv6 ? "]" : "", server->httpPort, unique_id, uuid_str);
-  ret = http_request(url, data);
+  ret = http_request_ex(url, NULL, 0, NULL, HTTP_SHORT_TIMEOUT_MS, NULL, data);
 
   http_free_data(data);
   return ret;
@@ -624,7 +628,7 @@ int gs_applist(PSERVER_DATA server, PAPP_LIST *list) {
   snprintf(url, sizeof(url), "https://%s%s%s:%u/applist?uniqueid=%s&uuid=%s",
            server->ipv6 ? "[" : "", server->serverInfo.address, server->ipv6 ? "]" : "",
            server->httpsPort, unique_id, uuid_str);
-  if (http_request(url, data) != GS_OK)
+  if (http_request_ex(url, NULL, 0, NULL, HTTP_SHORT_TIMEOUT_MS, NULL, data) != GS_OK)
     ret = GS_IO_ERROR;
   else if ((ret = xml_status(data->memory, data->size)) == GS_OK &&
            xml_applist(data->memory, data->size, list) != GS_OK)
@@ -683,7 +687,9 @@ int gs_start_app(PSERVER_DATA server, STREAM_CONFIGURATION *config, int appId, b
            server->httpsPort, server->currentGame ? "resume" : "launch", unique_id, uuid_str, appId, config->width, config->height, fps, sops, rikey_hex, rikeyid, localaudio, surround_info, gamepad_mask, gamepad_mask,
            (config->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ? "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" : "",
            LiGetLaunchUrlQueryParameters());
-  if ((ret = http_request(url, data)) == GS_OK)
+  // /launch and /resume may wait on slow game startup or host prep commands,
+  // so rely on the 5s connect timeout instead of a request timeout.
+  if ((ret = http_request_ex(url, NULL, 0, NULL, HTTP_LAUNCH_TIMEOUT_MS, NULL, data)) == GS_OK)
     server->currentGame = appId;
   else
     goto cleanup;
@@ -730,7 +736,7 @@ int gs_quit_app(PSERVER_DATA server) {
   snprintf(url, sizeof(url), "https://%s%s%s:%u/cancel?uniqueid=%s&uuid=%s",
            server->ipv6 ? "[" : "", server->serverInfo.address, server->ipv6 ? "]" : "",
            server->httpsPort, unique_id, uuid_str);
-  if ((ret = http_request(url, data)) != GS_OK)
+  if ((ret = http_request_ex(url, NULL, 0, NULL, HTTP_CANCEL_TIMEOUT_MS, NULL, data)) != GS_OK)
     goto cleanup;
 
   if ((ret = xml_status(data->memory, data->size)) != GS_OK)
