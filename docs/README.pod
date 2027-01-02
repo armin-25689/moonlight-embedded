@@ -188,8 +188,9 @@ By default the encryption keys are stored in $XDG_CACHE_DIR/moonlight or ~/.cach
 
 =item B<-keyalgorithm> [I<ALGORITHM[:PARAMETER]>]
 
-Force change CLIENT_KEY_ALGORITHM and CLIENT_KEY_PARAMETER to <ALGORITHMS:PARAMETER>.
-For example: 'RSA:4096' 'ML-DSA-65'.
+Force change CLIENT_KEY_ALGORITHM and CLIENT_KEY_PARAMETER to <ALGORITHMS:PARAMETER> 
+when generate keys to keydir.
+ For example: 'RSA:4096' 'ML-DSA-65'.
 
 =item B<-mapping> [I<MAPPING>]
 
